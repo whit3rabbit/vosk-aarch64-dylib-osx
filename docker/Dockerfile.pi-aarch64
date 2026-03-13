@@ -1,0 +1,83 @@
+# Build libvosk.so for Raspberry Pi (Linux aarch64)
+#
+# On Apple Silicon, Docker Desktop runs this natively (no QEMU) since both
+# host and container are arm64. The resulting ELF binary matches the Pi's
+# runtime environment.
+#
+# Usage (from repo root):
+#   docker build -f docker/Dockerfile.pi-aarch64 -t vosk-pi-build .
+#   docker run --rm vosk-pi-build cat /build/libvosk.so > libvosk.so
+
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Build toolchain and kaldi dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    automake \
+    autoconf \
+    libtool \
+    git \
+    wget \
+    ca-certificates \
+    gfortran \
+    python3 \
+    zlib1g-dev \
+    unzip \
+    sox \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+
+# Copy submodule sources
+COPY kaldi/ /build/kaldi/
+COPY vosk-api/ /build/vosk-api/
+
+# --- Clean stale macOS build artifacts ---
+# The host may have run build.sh which leaves .depend.mk files with macOS SDK
+# paths (e.g. /Library/Developer/CommandLineTools/...) that break Linux builds.
+RUN find /build/kaldi/src -name '.depend.mk' -delete && \
+    find /build/kaldi/src -name '*.o' -delete && \
+    find /build/vosk-api/src -name '*.o' -delete
+
+# --- Patch OpenFST build flags (remove x86 SSE instructions) ---
+RUN sed -i 's/ -msse -msse2//' /build/kaldi/tools/Makefile
+
+# --- Build OpenBLAS (DYNAMIC_ARCH auto-detects ARM64) ---
+RUN cd /build/kaldi/tools && \
+    extras/install_openblas.sh
+
+# --- Build OpenFST ---
+# Limit parallelism to avoid OOM in Docker Desktop (default memory cap is low).
+# Clean first to remove any corrupted .o files from prior OOM-killed builds.
+ARG NJOBS=4
+RUN cd /build/kaldi/tools/openfst-1.8.0 && make clean 2>/dev/null; \
+    cd /build/kaldi/tools && make -j${NJOBS} openfst
+
+# --- Configure and build kaldi ---
+# EXTRA_CXXFLAGS=-fPIC is required: kaldi .a archives get linked into libvosk.so,
+# and aarch64 Linux requires PIC code in shared libraries (unlike macOS).
+RUN cd /build/kaldi/src && \
+    ./configure --static --static-fst --use-cuda=no --mathlib=OPENBLAS && \
+    make -j${NJOBS} depend && \
+    make -j${NJOBS} EXTRA_CXXFLAGS=-fPIC online2 lm rnnlm
+
+# --- Build libvosk.so ---
+# install_openblas.sh bundles LAPACK inside libopenblas.a (no separate liblapack.a),
+# so we pass the lib directly via EXTRA_LDFLAGS instead of using HAVE_OPENBLAS_CLAPACK.
+RUN cd /build/vosk-api/src && \
+    make \
+        KALDI_ROOT=/build/kaldi \
+        OPENFST_ROOT=/build/kaldi/tools/openfst \
+        HAVE_OPENBLAS_CLAPACK=0 \
+        HAVE_ACCELERATE=0 \
+        EXTRA_CFLAGS="-I/build/kaldi/tools/OpenBLAS/install/include" \
+        EXTRA_LDFLAGS="/build/kaldi/tools/OpenBLAS/install/lib/libopenblas.a -lgfortran -lm -lpthread" \
+        CXX=g++ \
+        clean all
+
+# Copy to a known location for extraction
+RUN cp /build/vosk-api/src/libvosk.so /build/libvosk.so
+
+CMD ["echo", "Use: docker cp <container>:/build/libvosk.so ."]
